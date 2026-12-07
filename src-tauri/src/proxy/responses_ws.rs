@@ -51,9 +51,7 @@ use super::{
         responses_late_arguments::Repair,
         AuthStrategy, CodexAdapter, ProviderAdapter,
     },
-    response_processor::{
-        log_usage_internal, sse_data_is_non_metadata_event, usage_logging_enabled,
-    },
+    response_processor::{log_usage_internal, sse_data_starts_output, usage_logging_enabled},
     server::ProxyState,
     usage::parser::TokenUsage,
     ProxyError,
@@ -706,7 +704,7 @@ impl Pending {
         let stream_id = event.get("stream_id").cloned();
         let data = event.to_string();
         let kind = event["type"].as_str();
-        if self.first_token_ms.is_none() && sse_data_is_non_metadata_event(kind, &data) {
+        if self.first_token_ms.is_none() && sse_data_starts_output(kind, &data) {
             self.first_token_ms = Some(self.turn.ctx.start_time.elapsed().as_millis() as u64);
         }
         let events = match &mut self.repair {

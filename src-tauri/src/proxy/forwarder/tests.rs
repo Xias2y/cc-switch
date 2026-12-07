@@ -496,6 +496,7 @@ async fn streaming_header_wait_uses_first_byte_timeout_on_hyper_path() {
             true, // streaming
             true, // preserve_exact_header_case → hyper path
             None,
+            None,
         ),
     )
     .await
@@ -6229,6 +6230,7 @@ mod system_proxy_quit {
                 b"{}".to_vec(),
                 streaming,
                 false, // preserve_exact_header_case → pooled reqwest path
+                None,
                 None,
             )
             .await
