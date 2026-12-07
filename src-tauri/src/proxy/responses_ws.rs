@@ -681,11 +681,7 @@ impl Pending {
         // Match the HTTP path: aggregation aliases do not affect route counters,
         // and a WS prewarm is not a productive request.
         let connection_guard = if !turn.ctx.is_stack && !turn.prewarm {
-            let guard = ActiveConnectionGuard::acquire(state.status.clone()).await;
-            let mut status = state.status.write().await;
-            status.total_requests = status.total_requests.saturating_add(1);
-            status.last_request_at = Some(chrono::Utc::now().to_rfc3339());
-            Some(guard)
+            Some(ActiveConnectionGuard::acquire(state.status.clone()).await)
         } else {
             None
         };
