@@ -411,6 +411,8 @@ export const handlers = [
     }),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/get_codex_capabilities`, () => success({})),
+
   http.post(`${TAURI_ENDPOINT}/get_proxy_stack`, () =>
     success({ active: false, members: [] }),
   ),

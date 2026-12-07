@@ -4105,7 +4105,10 @@ mod codex_stack {
         request["input"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"type":"function_call_output","call_id":"keep","output":{"_value":7}}));
+            .extend([
+                json!({"type":"function_call","call_id":"keep","name":"test_tool","arguments":"{}","encrypted_function_args":"cipher-args"}),
+                json!({"type":"function_call_output","call_id":"keep","output":{"_value":7}}),
+            ]);
         let error = forwarder(true)
             .forward_with_retry(
                 &AppType::Codex,

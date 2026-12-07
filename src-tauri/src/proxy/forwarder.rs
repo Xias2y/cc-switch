@@ -2245,12 +2245,14 @@ impl RequestForwarder {
 
         // Codex 以为在跟内置 openai 说话时才发的字段（ChatGPT 后端私有）：第三方与本地原生
         // Responses 网关收到会整条 400（#9042），去掉后和 Codex 对自定义表发的一样。
-        if should_strip_codex_openai_only_fields(
-            app_type,
-            provider,
-            codex_responses_to_chat,
-            codex_responses_to_anthropic,
-        ) && super::providers::strip_codex_openai_only_request_fields(&mut request_body)
+        if !strict_native
+            && should_strip_codex_openai_only_fields(
+                app_type,
+                provider,
+                codex_responses_to_chat,
+                codex_responses_to_anthropic,
+            )
+            && super::providers::strip_codex_openai_only_request_fields(&mut request_body)
         {
             log::debug!(
                 "[Codex] Dropped OpenAI-only request fields for a third-party upstream (provider={})",
@@ -2320,9 +2322,8 @@ impl RequestForwarder {
                 } else {
                     overrides
                 };
-                let original = strict_native
-                    .then(|| overrides.body.as_ref().map(|_| filtered_body.clone()))
-                    .flatten();
+                let original =
+                    (strict_native && overrides.body.is_some()).then(|| filtered_body.clone());
                 privacy_dirty |= apply_local_proxy_body_overrides(&mut filtered_body, overrides);
                 if let Some(original) = original {
                     super::codex_native::validate_strict_context(&original, &filtered_body)?;
