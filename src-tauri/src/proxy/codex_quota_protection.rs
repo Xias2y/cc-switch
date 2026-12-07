@@ -10,10 +10,14 @@
 //! (lookup failure, expired login, no 5-hour or weekly window) the request goes
 //! upstream unchanged. It cannot reserve quota for requests already admitted.
 
+use crate::sync_utils::MutexExt;
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -37,7 +41,7 @@ const MAX_ACCOUNTS: usize = 256;
 const FIVE_HOUR_MINUTES: i64 = 300;
 const WEEKLY_MINUTES: i64 = 10_080;
 
-const RECOVERY: &str = "已暂停新的官方请求，第三方模型仍可使用。使用率回落到阈值以下或窗口重置后自动恢复（约 5 分钟内重新确认）；可在 CC Switch 设置 → 应用配置 → Codex 调整或关闭官方额度保护。 (Official requests paused; third-party models remain available. Requests resume once usage is below the thresholds or the window resets, rechecked within about 5 minutes. Adjust or disable protection in CC Switch settings.)";
+const RECOVERY: &str = "已暂停新的官方请求，第三方模型仍可使用。使用率回落到阈值以下或窗口重置后自动恢复（约 5 分钟内重新确认）；可在 CC Switch 设置 → 应用配置 → Codex 调整或关闭官方额度保护。如果额度已经用完、Codex 锁住了发送键，在 CC Switch 的 Codex 页面打开路由或聚合页签右侧的设置，打开「暂停使用官方登录」并重启 Codex。 (Official requests paused; third-party models remain available. Requests resume once usage is below the thresholds or the window resets, rechecked within about 5 minutes. Adjust or disable protection in CC Switch settings. If the quota is already used up and Codex has locked the send button, open the Routing or Aggregation settings on the Codex page in CC Switch, turn on \"Pause the official login\" and restart Codex.)";
 
 #[derive(Debug, Clone, PartialEq)]
 struct Window {
@@ -51,6 +55,7 @@ struct Snapshot {
     five_hour: Option<Window>,
     weekly: Option<Window>,
     observed_at: i64,
+    model_scoped: bool,
 }
 
 impl Snapshot {
@@ -59,6 +64,7 @@ impl Snapshot {
             five_hour: None,
             weekly: None,
             observed_at: now,
+            model_scoped: false,
         }
     }
 
@@ -162,6 +168,7 @@ impl Snapshot {
                 });
             }
             if reported {
+                snapshot.model_scoped = prefix != "codex";
                 return Some(snapshot);
             }
         }
@@ -169,8 +176,14 @@ impl Snapshot {
     }
 }
 
+struct CachedSnapshot {
+    snapshot: Snapshot,
+    revision: u64,
+}
+
 struct QuotaCache {
-    accounts: Mutex<HashMap<String, Snapshot>>,
+    accounts: Mutex<HashMap<String, CachedSnapshot>>,
+    revision: AtomicU64,
     lookup_timeout: Duration,
 }
 
@@ -178,47 +191,91 @@ impl Default for QuotaCache {
     fn default() -> Self {
         Self {
             accounts: Mutex::default(),
+            revision: AtomicU64::default(),
             lookup_timeout: LOOKUP_TIMEOUT,
         }
     }
 }
 
 impl QuotaCache {
+    fn next_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn fresh(&self, key: &str, now: i64) -> Option<Snapshot> {
-        let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts = self.accounts.lock_recover();
         accounts
             .get(key)
+            .map(|cached| &cached.snapshot)
             .filter(|snapshot| snapshot.is_fresh(now))
             .cloned()
     }
 
     fn store(&self, key: String, snapshot: Snapshot) {
-        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-        Self::insert(&mut accounts, key, snapshot);
+        let mut accounts = self.accounts.lock_recover();
+        self.insert(&mut accounts, key, snapshot);
     }
 
     /// Stores a lookup result unless a fresh reading arrived while it was in
     /// flight (response headers or a concurrent lookup); the newer one wins.
     fn store_lookup(&self, key: String, snapshot: Snapshot, now: i64) -> Snapshot {
-        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(newer) = accounts.get(&key).filter(|cached| cached.is_fresh(now)) {
+        let mut accounts = self.accounts.lock_recover();
+        if let Some(newer) = accounts
+            .get(&key)
+            .map(|cached| &cached.snapshot)
+            .filter(|snapshot| snapshot.is_fresh(now))
+        {
             return newer.clone();
         }
-        Self::insert(&mut accounts, key, snapshot.clone());
+        self.insert(&mut accounts, key, snapshot.clone());
         snapshot
     }
 
-    fn insert(accounts: &mut HashMap<String, Snapshot>, key: String, snapshot: Snapshot) {
+    /// Updates the shared quota without replacing newer or model-specific readings.
+    fn store_quota_observation(&self, key: String, mut snapshot: Snapshot, start_revision: u64) {
+        if snapshot.five_hour.is_none() && snapshot.weekly.is_none() {
+            return;
+        }
+        let mut accounts = self.accounts.lock_recover();
+        if let Some(cached) = accounts.get(&key) {
+            if cached.revision > start_revision {
+                return;
+            }
+            let previous = &cached.snapshot;
+            if previous.is_fresh(snapshot.observed_at) {
+                if previous.model_scoped {
+                    return;
+                }
+                if (snapshot.five_hour.is_none() && previous.five_hour.is_some())
+                    || (snapshot.weekly.is_none() && previous.weekly.is_some())
+                {
+                    snapshot.five_hour = snapshot.five_hour.or_else(|| previous.five_hour.clone());
+                    snapshot.weekly = snapshot.weekly.or_else(|| previous.weekly.clone());
+                    // A partial refresh must not extend the lifetime of an older window.
+                    snapshot.observed_at = previous.observed_at.min(snapshot.observed_at);
+                }
+            }
+        }
+        self.insert(&mut accounts, key, snapshot);
+    }
+
+    fn insert(
+        &self,
+        accounts: &mut HashMap<String, CachedSnapshot>,
+        key: String,
+        snapshot: Snapshot,
+    ) {
         if accounts.len() >= MAX_ACCOUNTS && !accounts.contains_key(&key) {
             let oldest = accounts
                 .iter()
-                .min_by_key(|(_, snapshot)| snapshot.observed_at)
+                .min_by_key(|(_, cached)| cached.snapshot.observed_at)
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
                 accounts.remove(&oldest);
             }
         }
-        accounts.insert(key, snapshot);
+        let revision = self.next_revision();
+        accounts.insert(key, CachedSnapshot { snapshot, revision });
     }
 
     async fn admit_with<F, Q>(
@@ -289,8 +346,27 @@ fn now_unix() -> i64 {
         .unwrap_or_default()
 }
 
+/// Codex's approval reviewer. OpenAI made auto-review free for ChatGPT
+/// sign-ins on 2026-10-06 and it no longer draws on the plan's usage, so pausing
+/// official requests must not pause it: otherwise every sandbox escalation fails
+/// with 403 while the visible conversation is still below the cap.
+pub(crate) const AUTO_REVIEW_MODEL: &str = "codex-auto-review";
+
+/// Whether the request is Codex's free approval reviewer.
+pub(crate) fn is_auto_review_model(request_model: Option<&str>) -> bool {
+    request_model.is_some_and(|model| model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL))
+}
+
 /// Rejects the request when the account's latest usage reaches a threshold.
-pub(crate) async fn admit(token: &str, request_headers: &HeaderMap) -> Result<(), ProxyError> {
+pub(crate) async fn admit(
+    token: &str,
+    request_headers: &HeaderMap,
+    request_model: Option<&str>,
+) -> Result<(), ProxyError> {
+    // Free for ChatGPT sign-ins, so it is exempt even while official requests are paused.
+    if is_auto_review_model(request_model) {
+        return Ok(());
+    }
     let config = crate::settings::get_settings().codex_quota_protection;
     let account_id = request_headers
         .get("chatgpt-account-id")
@@ -313,6 +389,29 @@ pub(crate) fn observe_response(token: &str, request_headers: &HeaderMap, respons
     if let Some(snapshot) = Snapshot::from_headers(response, now_unix()) {
         cache().store(request_account_key(token, request_headers), snapshot);
     }
+}
+
+/// Orders refreshes and cache writes even when they occur in the same second.
+pub(crate) fn begin_quota_refresh() -> u64 {
+    cache().next_revision()
+}
+
+/// Syncs a successful shared `wham/usage` reading from a UI or tray refresh.
+pub(crate) fn observe_quota(
+    token: &str,
+    account_id: Option<&str>,
+    quota: &SubscriptionQuota,
+    start_revision: u64,
+) {
+    if !quota.success
+        || !crate::settings::get_settings()
+            .codex_quota_protection
+            .enabled
+    {
+        return;
+    }
+    let snapshot = Snapshot::from_quota(quota, now_unix());
+    cache().store_quota_observation(account_key(token, account_id), snapshot, start_revision);
 }
 
 #[cfg(test)]
@@ -368,10 +467,18 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_off_and_saved_thresholds_validate() {
+    fn auto_review_is_exempt_from_quota_protection() {
+        assert!(is_auto_review_model(Some("codex-auto-review")));
+        assert!(is_auto_review_model(Some("Codex-Auto-Review")));
+        assert!(!is_auto_review_model(Some("gpt-6.2-sol")));
+        assert!(!is_auto_review_model(None));
+    }
+
+    #[test]
+    fn defaults_are_on_and_saved_thresholds_validate() {
         let defaults: CodexQuotaProtection = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults, CodexQuotaProtection::default());
-        assert!(!defaults.enabled);
+        assert!(defaults.enabled);
         assert_eq!(
             (defaults.five_hour_threshold, defaults.weekly_threshold),
             (95, 98)
@@ -415,7 +522,7 @@ mod tests {
             Some(Snapshot {
                 five_hour: None,
                 weekly: window(22.0, Some(1_793_777_289)),
-                observed_at: NOW,
+                ..Snapshot::empty(NOW)
             })
         );
     }
@@ -474,7 +581,7 @@ mod tests {
         let snapshot = |five_hour, weekly| Snapshot {
             five_hour: window(five_hour, None),
             weekly: window(weekly, None),
-            observed_at: NOW,
+            ..Snapshot::empty(NOW)
         };
         assert!(snapshot(94.99, 97.99).check(&config).is_ok());
         assert!(snapshot(95.0, 10.0).check(&config).is_err());
@@ -491,8 +598,7 @@ mod tests {
     fn snapshots_expire_after_ttl_or_a_window_reset() {
         let snapshot = Snapshot {
             five_hour: window(99.0, Some(NOW + 60)),
-            weekly: None,
-            observed_at: NOW,
+            ..Snapshot::empty(NOW)
         };
         assert!(snapshot.is_fresh(NOW + 59));
         assert!(!snapshot.is_fresh(NOW + 60));
@@ -502,7 +608,10 @@ mod tests {
     #[tokio::test]
     async fn disabled_never_queries() {
         let cache = QuotaCache::default();
-        let disabled = CodexQuotaProtection::default();
+        let disabled = CodexQuotaProtection {
+            enabled: false,
+            ..CodexQuotaProtection::default()
+        };
         assert!(cache
             .admit_with("a".into(), &disabled, NOW, || async {
                 panic!("must not query")
@@ -520,8 +629,7 @@ mod tests {
             "a".into(),
             Snapshot {
                 five_hour: window(50.0, None),
-                weekly: None,
-                observed_at: NOW,
+                ..Snapshot::empty(NOW)
             },
         );
         assert!(cache
@@ -532,8 +640,7 @@ mod tests {
             "a".into(),
             Snapshot {
                 five_hour: window(95.0, None),
-                weekly: None,
-                observed_at: NOW,
+                ..Snapshot::empty(NOW)
             },
         );
         assert!(matches!(
@@ -562,8 +669,7 @@ mod tests {
             "a".into(),
             Snapshot {
                 five_hour: window(99.0, None),
-                weekly: None,
-                observed_at: NOW - SNAPSHOT_TTL_SECS,
+                ..Snapshot::empty(NOW - SNAPSHOT_TTL_SECS)
             },
         );
         for _ in 0..3 {
@@ -630,8 +736,7 @@ mod tests {
         let config = enabled();
         let blocked = Snapshot {
             five_hour: window(95.0, None),
-            weekly: None,
-            observed_at: NOW + 1,
+            ..Snapshot::empty(NOW + 1)
         };
         // Another request's response headers land before this lookup fails.
         let result = cache
@@ -698,5 +803,122 @@ mod tests {
         assert_eq!(accounts.len(), MAX_ACCOUNTS);
         assert!(!accounts.contains_key("0"));
         assert!(accounts.contains_key("new"));
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_clears_cached_block_without_waiting_for_ttl() {
+        let cache = QuotaCache::default();
+        let config = enabled();
+        let no_query = || async { panic!("must not query") };
+
+        // Account hits the 5h threshold and is blocked.
+        cache.store(
+            "a".into(),
+            Snapshot {
+                five_hour: window(95.0, Some(NOW + 3_600)),
+                weekly: window(20.0, None),
+                ..Snapshot::empty(NOW)
+            },
+        );
+        assert!(matches!(
+            cache
+                .admit_with("a".into(), &config, NOW + 5, no_query)
+                .await,
+            Err(ProxyError::CodexQuotaProtection(_))
+        ));
+
+        // User applies a web reset card and refreshes quota before the 5m TTL expires.
+        let start_revision = cache.next_revision();
+        let refreshed = Snapshot::from_quota(&quota(Some(0.0), Some(20.0)), NOW + 11);
+        cache.store_quota_observation("a".into(), refreshed, start_revision);
+
+        assert!(cache
+            .admit_with("a".into(), &config, NOW + 12, no_query)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_preserves_newer_response_reading_and_applies_higher_usage() {
+        let cache = QuotaCache::default();
+        let config = enabled();
+        let no_query = || async { panic!("must not query") };
+
+        // A response header arrives in the same second the slower refresh started.
+        let start_revision = cache.next_revision();
+        cache.store(
+            "a".into(),
+            Snapshot {
+                five_hour: window(96.0, None),
+                ..Snapshot::empty(NOW)
+            },
+        );
+        let stale_refresh = Snapshot::from_quota(&quota(Some(80.0), None), NOW + 2);
+        cache.store_quota_observation("a".into(), stale_refresh, start_revision);
+        assert!(matches!(
+            cache
+                .admit_with("a".into(), &config, NOW + 3, no_query)
+                .await,
+            Err(ProxyError::CodexQuotaProtection(_))
+        ));
+
+        // A refresh started after the last reading that observes threshold usage blocks immediately.
+        cache.store(
+            "b".into(),
+            Snapshot {
+                five_hour: window(50.0, None),
+                ..Snapshot::empty(NOW)
+            },
+        );
+        let start_revision = cache.next_revision();
+        let over_limit = Snapshot::from_quota(&quota(Some(96.0), None), NOW + 6);
+        cache.store_quota_observation("b".into(), over_limit, start_revision);
+        assert!(matches!(
+            cache
+                .admit_with("b".into(), &config, NOW + 7, no_query)
+                .await,
+            Err(ProxyError::CodexQuotaProtection(_))
+        ));
+    }
+
+    #[test]
+    fn partial_quota_refresh_keeps_the_other_window_and_its_expiry() {
+        let cache = QuotaCache::default();
+        cache.store(
+            "a".into(),
+            Snapshot {
+                five_hour: window(95.0, None),
+                weekly: window(98.0, Some(NOW + 3_600)),
+                ..Snapshot::empty(NOW)
+            },
+        );
+        let start_revision = cache.next_revision();
+        let refreshed = Snapshot::from_quota(&quota(Some(0.0), None), NOW + 10);
+        cache.store_quota_observation("a".into(), refreshed, start_revision);
+
+        let cached = cache.fresh("a", NOW + 10).unwrap();
+        assert_eq!(cached.five_hour.as_ref().unwrap().used_percent, 0.0);
+        assert_eq!(cached.weekly, window(98.0, Some(NOW + 3_600)));
+        assert!(cached.check(&enabled()).is_err());
+        assert!(cache.fresh("a", NOW + SNAPSHOT_TTL_SECS).is_none());
+    }
+
+    #[test]
+    fn shared_quota_refresh_preserves_a_fresh_model_specific_limit() {
+        let cache = QuotaCache::default();
+        let headers = headers(&[
+            ("x-codex-active-limit", "codex-bengalfox"),
+            ("x-codex-bengalfox-primary-used-percent", "95"),
+            ("x-codex-bengalfox-primary-window-minutes", "300"),
+        ]);
+        let blocked = Snapshot::from_headers(&headers, NOW).unwrap();
+        cache.store("a".into(), blocked.clone());
+
+        let start_revision = cache.next_revision();
+        let refreshed = Snapshot::from_quota(&quota(None, Some(1.0)), NOW + 10);
+        cache.store_quota_observation("a".into(), refreshed, start_revision);
+
+        assert!(blocked.check(&enabled()).is_err());
+        assert_eq!(cache.fresh("a", NOW + 10), Some(blocked));
     }
 }

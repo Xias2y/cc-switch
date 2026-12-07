@@ -36,18 +36,25 @@ use tokio_tungstenite::{
 use super::{
     body_filter::filter_private_params_with_whitelist,
     forwarder::{
-        should_strip_codex_client_fingerprint_header, validate_codex_official_request,
+        headers::{
+            apply_local_proxy_header_overrides, should_strip_codex_client_fingerprint_header,
+        },
+        managed_auth::validate_codex_official_request,
+        request_body::apply_local_proxy_body_overrides,
         ActiveConnectionGuard,
     },
     handler_context::RequestContext,
+    handlers::MAX_REQUEST_BODY_BYTES,
     providers::{
         self,
         codex_compaction::{self, NativeCompactionState},
         responses_late_arguments::Repair,
         AuthStrategy, CodexAdapter, ProviderAdapter,
     },
-    response_processor::{log_usage_internal, sse_data_starts_output, usage_logging_enabled},
-    server::{ProxyState, MAX_REQUEST_BODY_BYTES},
+    response_processor::{
+        log_usage_internal, sse_data_is_non_metadata_event, usage_logging_enabled,
+    },
+    server::ProxyState,
     usage::parser::TokenUsage,
     ProxyError,
 };
@@ -291,7 +298,7 @@ async fn select_turn(
         .as_ref()
         .and_then(|m| m.local_proxy_request_overrides.as_ref())
     {
-        super::forwarder::apply_local_proxy_body_overrides(&mut frame, overrides);
+        apply_local_proxy_body_overrides(&mut frame, overrides);
         if !strict_native {
             frame = filter_private_params_with_whitelist(frame, &[]);
         }
@@ -414,11 +421,9 @@ pub(super) fn upstream_headers(
                     && !super::codex_native::protocol_header(provider, name.as_str())
                     && should_strip_codex_client_fingerprint_header(
                         name.as_str(),
-                        "/responses",
                         false,
                         false,
                         true,
-                        false,
                     ))
                     || name.as_str() == "x-codex-turn-state"
             })
@@ -450,7 +455,7 @@ pub(super) fn upstream_headers(
     {
         headers.insert(header::USER_AGENT, ua);
     }
-    super::forwarder::apply_local_proxy_header_overrides(
+    apply_local_proxy_header_overrides(
         &mut headers,
         provider
             .meta
@@ -701,7 +706,7 @@ impl Pending {
         let stream_id = event.get("stream_id").cloned();
         let data = event.to_string();
         let kind = event["type"].as_str();
-        if self.first_token_ms.is_none() && sse_data_starts_output(kind, &data) {
+        if self.first_token_ms.is_none() && sse_data_is_non_metadata_event(kind, &data) {
             self.first_token_ms = Some(self.turn.ctx.start_time.elapsed().as_millis() as u64);
         }
         let events = match &mut self.repair {
@@ -889,7 +894,10 @@ async fn session(
                         continue;
                     }
                 };
-                if turn.ctx.app_config.auto_failover_enabled || needs_http(&turn.ctx.provider) {
+                if turn.ctx.privacy_filter_config.enabled
+                    || turn.ctx.app_config.auto_failover_enabled
+                    || needs_http(&turn.ctx.provider)
+                {
                     super::codex_capabilities::ws(&state, &turn.ctx.provider, &headers, turn.frame["model"].as_str().unwrap_or_default(), false, true);
                     fallback(&state, key.as_deref(), &mut down).await;
                     break;
@@ -972,7 +980,7 @@ async fn session(
                                 if head.first_token_ms.is_none()
                                     && !super::codex_native::strict_passthrough(&head.turn.ctx.provider, &head.turn.frame)
                                     && super::opaque_state_rectifier::detect_opaque_state_rejection(
-                                        &error, &head.turn.ctx.rectifier_config, &head.turn.frame, !head.turn.official
+                                        &error, &head.turn.ctx.rectifier_config, Some(&head.turn.frame), !head.turn.official
                                     ).is_some_and(|rejection| {
                                         let mut repaired = head.turn.frame.clone();
                                         super::opaque_state_rectifier::rectify_opaque_state(&mut repaired, rejection).applied

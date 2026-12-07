@@ -102,12 +102,12 @@ pub(super) fn protocol_header(provider: &Provider, name: &str) -> bool {
 }
 
 /// Legacy summary expansion remains available only outside strict native routes.
-pub(crate) fn prepare(provider: &Provider, body: &mut Value) {
+pub(crate) fn prepare(provider: &Provider, body: &mut Value) -> bool {
     if strict_passthrough(provider, body) {
-        return;
+        return false;
     }
     let native = native_compaction(provider, body["model"].as_str().unwrap_or_default());
-    super::providers::codex_compaction::prepare_third_party_request(body, !native);
+    super::providers::codex_compaction::prepare_third_party_request(body, !native)
 }
 
 fn compactions(value: &Value, field: &str) -> Vec<String> {
@@ -239,16 +239,28 @@ pub(super) fn observe(provider: &Provider, headers: &HeaderMap, request: &Value,
     }
 }
 
+pub(super) fn observation_request(request: &Value) -> Value {
+    // Retain compaction items only, not a copy of the potentially large input transcript.
+    let input = request["input"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| super::providers::codex_compaction::is_compaction_item(i))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({"model":request["model"],"input":input})
+}
+
 /// Observe completed native items without changing any response bytes or events.
 pub(super) async fn observe_http(
     response: ProxyResponse,
     provider: &Provider,
     headers: &HeaderMap,
-    request: &Value,
+    request: Value,
 ) -> Result<ProxyResponse, ProxyError> {
-    if !native_compaction(provider, request["model"].as_str().unwrap_or_default()) {
-        return Ok(response);
-    }
     let status = response.status();
     let response_headers = response.headers().clone();
     let encoding = get_content_encoding(&response_headers);
@@ -268,7 +280,7 @@ pub(super) async fn observe_http(
             .flatten()
         });
         if let Ok(value) = serde_json::from_slice(decoded.as_deref().unwrap_or(&bytes)) {
-            observe(provider, headers, request, &value);
+            observe(provider, headers, &request, &value);
         }
         return Ok(ProxyResponse::buffered(status, response_headers, bytes));
     }
@@ -277,18 +289,6 @@ pub(super) async fn observe_http(
     }
     let provider = provider.clone();
     let headers = headers.clone();
-    // Retain compaction items only, not a copy of the potentially large input transcript.
-    let input = request["input"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| super::providers::codex_compaction::is_compaction_item(i))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let request = json!({"model":request["model"],"input":input});
     let stream = response.bytes_stream();
     let stream = async_stream::stream! {
         tokio::pin!(stream);

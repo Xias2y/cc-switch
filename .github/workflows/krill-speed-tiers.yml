@@ -2,7 +2,7 @@ name: Krill speed tiers build
 
 on:
   push:
-    branches: [fix/krill-speed-tiers]
+    branches: [fix/krill-speed-tiers, "integrate/**"]
   workflow_dispatch:
 
 permissions:
@@ -49,14 +49,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force artifacts, $env:CC_SWITCH_TEST_HOME | Out-Null
-          cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > build-messages.jsonl
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > build-messages.jsonl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $binary = Get-Content build-messages.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           Copy-Item -LiteralPath $binary -Destination artifacts/ccs-krill-acceptance.exe
       - name: Catalog and forwarding regressions
         shell: pwsh
         run: |
-          foreach ($suite in @('codex_krill_models::', 'codex_direct::tests::', 'codex_config::tests::', 'proxy::responses_ws::tests::', 'proxy::codex_native::tests::')) {
+          foreach ($suite in @('codex_krill_models::', 'codex_direct::tests::', 'codex_config::tests::', 'mode::controller::mode_tests::', 'proxy::responses_ws::', 'proxy::codex_native::tests::', 'proxy::forwarder::tests::', 'proxy::opaque_state_rectifier::tests::')) {
             & ./artifacts/ccs-krill-acceptance.exe $suite --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

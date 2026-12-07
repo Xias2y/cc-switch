@@ -173,6 +173,9 @@ pub(crate) fn apply(catalog: &mut Value, models: &Models, stack_key: Option<&str
     let language = crate::tray::tray_language();
     let prefix = stack_key.map(|key| format!("ccs-{key}/"));
     for entry in entries {
+        if entry.get("cc_switch_fast").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
         let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
             continue;
         };
@@ -316,6 +319,19 @@ mod tests {
         assert!(parse(&json!({"data":[{"id":"gpt-6-astra"}]})).is_none());
         apply(&mut catalog, &models, None);
         assert_eq!(catalog["models"][0]["service_tiers"][1]["id"], "ultrafast");
+
+        let mut disabled = json!({"models": [{
+            "slug":"gpt-6-astra", "cc_switch_fast":false, "service_tiers":[],
+            "additional_speed_tiers":[], "use_responses_lite":true
+        }]});
+        apply(&mut disabled, &models, None);
+        assert_eq!(disabled["models"][0]["service_tiers"], json!([]));
+        assert_eq!(disabled["models"][0]["additional_speed_tiers"], json!([]));
+        assert_eq!(disabled["models"][0]["use_responses_lite"], true);
+        disabled["models"][0]["cc_switch_fast"] = json!(true);
+        apply(&mut disabled, &models, None);
+        assert_eq!(disabled["models"][0]["service_tiers"][1]["id"], "ultrafast");
+        assert_eq!(disabled["models"][0]["use_responses_lite"], true);
     }
 
     #[tokio::test]
