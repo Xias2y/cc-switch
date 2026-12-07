@@ -195,8 +195,7 @@ pub(crate) fn compaction_incomplete_reason(finish_reason: Option<&str>) -> Optio
 /// CC Switch 包装的压缩摘要谁都解不开，转成用户消息。
 ///
 /// 别的压缩条目看不出来源，可能正是这家自己签发、能正常解开的，原样发出；上游明确拒绝后
-/// 由 `opaque_state_rectifier` 换成文字重试。请求里没有前两类条目时一个字节都不动。
-#[cfg(test)]
+/// 由 `opaque_state_rectifier` 处理，原生压缩内容保持完整。
 pub(crate) fn prepare_native_third_party_request(body: &mut Value) -> bool {
     prepare_third_party_request(body, true)
 }
