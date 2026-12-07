@@ -216,7 +216,7 @@ pub fn get_codex_capabilities(
 {
     let providers = state
         .db
-        .get_all_providers("codex")
+        .get_all_providers(&AppType::Codex)
         .map_err(|error| error.to_string())?;
     Ok(crate::proxy::codex_capabilities::snapshot(
         providers.values(),

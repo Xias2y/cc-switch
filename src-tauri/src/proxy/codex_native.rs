@@ -292,21 +292,24 @@ pub(super) async fn observe_http(
     let stream = response.bytes_stream();
     let stream = async_stream::stream! {
         tokio::pin!(stream);
-        let mut buffer = String::new();
-        let mut remainder = Vec::new();
+        let mut sse = super::sse::SseBuffer::with_max_pending_bytes(
+            super::hyper_client::MAX_RESPONSE_BODY_BYTES,
+        );
         while let Some(chunk) = stream.next().await {
             if let Ok(bytes) = &chunk {
-                super::sse::append_utf8_safe(&mut buffer, &mut remainder, bytes);
-                while let Some(block) = super::sse::take_sse_block(&mut buffer) {
+                sse.push_bytes(bytes);
+                while let Some(block) = sse.next_block() {
                     if block.contains("response.completed") {
-                        for line in block.lines().filter_map(|l| l.strip_prefix("data:")) {
-                            if let Ok(event) = serde_json::from_str::<Value>(line.trim()) {
-                                if event["type"] == "response.completed" { observe(&provider, &headers, &request, &event["response"]); }
+                        for line in super::sse::split_sse_lines(block) {
+                            let Some(data) = super::sse::strip_sse_field(line, "data") else { continue };
+                            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                                if event["type"] == "response.completed" {
+                                    observe(&provider, &headers, &request, &event["response"]);
+                                }
                             }
                         }
                     }
                 }
-                if buffer.len() > super::hyper_client::MAX_RESPONSE_BODY_BYTES { buffer.clear(); remainder.clear(); }
             }
             yield chunk;
         }

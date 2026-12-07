@@ -962,8 +962,8 @@ impl Database {
             ..Default::default()
         });
         provider.created_at = Some(chrono::Utc::now().timestamp_millis());
-        provider.sort_index = Some(self.next_sort_index_for_app("codex")?);
-        self.save_provider("codex", &provider)
+        provider.sort_index = Some(self.next_sort_index_for_app(&AppType::Codex)?);
+        self.save_provider(&AppType::Codex, &provider)
     }
 
     /// 按 id 兜底插入单条 official seed（仅当目标表中该 id 不存在时插入）。

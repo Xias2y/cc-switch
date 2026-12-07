@@ -267,9 +267,10 @@ async fn proxy(base: &str) -> (ProxyServer, String, Arc<Database>, RestoreState)
     let restore = RestoreState::capture();
     let db = Arc::new(Database::memory().unwrap());
     for id in ["route", "krill", "other"] {
-        db.save_provider("codex", &provider(id, base)).unwrap();
+        db.save_provider(&AppType::Codex, &provider(id, base))
+            .unwrap();
     }
-    db.set_current_provider("codex", "route").unwrap();
+    db.set_current_provider(&AppType::Codex, "route").unwrap();
     state::update(&DeviceStore::for_device(), |live| {
         let app = live.apps.entry("codex".into()).or_default();
         app.mode = Some(Mode::Proxy);
@@ -478,13 +479,13 @@ async fn unsupported_upstream_falls_back_once_and_http_remains_available() {
 mod live_tests;
 
 fn enable_native(db: &Database, id: &str) {
-    let mut provider = db.get_provider_by_id(id, "codex").unwrap().unwrap();
+    let mut provider = db.get_provider_by_id(id, &AppType::Codex).unwrap().unwrap();
     provider.meta = Some(crate::provider::ProviderMeta {
         codex_native_compaction: Some(true),
         codex_request_zstd: Some(true),
         ..Default::default()
     });
-    db.save_provider("codex", &provider).unwrap();
+    db.save_provider(&AppType::Codex, &provider).unwrap();
 }
 
 #[tokio::test]

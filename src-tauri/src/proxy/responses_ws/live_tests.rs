@@ -36,12 +36,12 @@ async fn live_krill_speed_tiers_acceptance() {
         api_format: Some("openai_responses".into()),
         ..Default::default()
     });
-    db.save_provider("codex", &krill).unwrap();
+    db.save_provider(&AppType::Codex, &krill).unwrap();
     let mut route = krill.clone();
     route.id = "unused-route".into();
     route.name = "Unused route".into();
-    db.save_provider("codex", &route).unwrap();
-    db.set_current_provider("codex", &route.id).unwrap();
+    db.save_provider(&AppType::Codex, &route).unwrap();
+    db.set_current_provider(&AppType::Codex, &route.id).unwrap();
     state::update(&DeviceStore::for_device(), |live| {
         let app = live.apps.entry("codex".into()).or_default();
         app.mode = Some(Mode::Proxy);
@@ -66,6 +66,7 @@ async fn live_krill_speed_tiers_acceptance() {
         key: "krill".into(),
         route: false,
         model_ids: vec![],
+        unpublished: None,
     }];
     let target = Target::Proxy {
         route: &route,
@@ -735,14 +736,14 @@ async fn live_official_and_krill_acceptance() {
     let report_path = PathBuf::from(std::env::var_os("CCS_WS_LIVE_REPORT").expect("report path"));
     let restore = RestoreState::capture();
     let db = Arc::new(Database::memory().unwrap());
-    db.save_provider("codex", &official()).unwrap();
+    db.save_provider(&AppType::Codex, &official()).unwrap();
     let krill = Provider::with_id(
         "live-krill".into(),
         "Krill".into(),
         fixture["krill_settings"].clone(),
         None,
     );
-    db.save_provider("codex", &krill).unwrap();
+    db.save_provider(&AppType::Codex, &krill).unwrap();
     state::update(&DeviceStore::for_device(), |live| {
         let app = live.apps.entry("codex".into()).or_default();
         app.mode = Some(Mode::Proxy);

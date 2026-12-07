@@ -12,7 +12,7 @@ async fn krill_speed_tiers_pass_through_http_and_websocket_without_becoming_over
     let (proxy, url, db, _restore) = proxy(&upstream.base).await;
     let mut krill = provider("krill", &upstream.base);
     krill.name = "Krill".into();
-    db.save_provider("codex", &krill).unwrap();
+    db.save_provider(&AppType::Codex, &krill).unwrap();
     let mut socket = client(&url, "krill-speed-tiers").await;
     for tier in ["priority", "ultrafast", "default"] {
         let body = json!({"model":"ccs-krill/gpt-6-astra", "service_tier":tier,

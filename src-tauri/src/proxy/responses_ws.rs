@@ -143,7 +143,7 @@ fn http_required() -> Response {
 pub(super) async fn upgrade(state: ProxyState, request: axum::extract::Request) -> Response {
     // Keep the existing HTTP retry/circuit-breaker path when routing requires
     // failover. Aggregation resolves an explicitly selected provider instead.
-    match state.db.get_proxy_config_for_app("codex").await {
+    match state.db.get_proxy_config_for_app(&AppType::Codex).await {
         Ok(config)
             if config.auto_failover_enabled
                 && !crate::mode::stack::stack_mode_now(&AppType::Codex) =>
@@ -321,7 +321,7 @@ async fn select_turn(
             let token = bearer(headers).ok_or_else(|| {
                 ProxyError::AuthError("Official route requires a bearer token".into())
             })?;
-            super::codex_quota_protection::admit(token, headers).await?;
+            super::codex_quota_protection::admit(token, headers, frame["model"].as_str()).await?;
         }
         if !strict_native {
             codex_compaction::scrub_ccswitch_state_for_official(&mut frame);
@@ -357,13 +357,13 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then_some(token.trim())
 }
 
-fn needs_http(provider: &Provider) -> bool {
+fn needs_http(provider: &Provider, outbound_model: Option<&str>) -> bool {
     providers::should_convert_codex_responses_to_chat(provider, "/responses")
         || providers::should_convert_codex_responses_to_anthropic(provider, "/responses")
         || provider.is_github_copilot()
         || provider.is_xai_oauth()
         || provider.is_codex_oauth() && !providers::is_codex_official_provider(provider)
-        || providers::provider_needs_responses_namespace_flatten(provider)
+        || providers::provider_needs_responses_namespace_flatten(provider, outbound_model)
 }
 
 pub(super) fn upstream_headers(
@@ -535,7 +535,7 @@ async fn connect(
     uri: &Uri,
     turn: &Turn,
 ) -> Result<Connected, ProxyError> {
-    if needs_http(&turn.ctx.provider) {
+    if needs_http(&turn.ctx.provider, turn.ctx.outbound_model.as_deref()) {
         return Ok(Connected::Http);
     }
     let url = upstream_url(&turn.ctx.provider, uri)?;
@@ -792,6 +792,7 @@ impl Pending {
             log_usage_internal(
                 &state,
                 &ctx.provider.id,
+                crate::provider::billing_multiplier(&ctx.provider),
                 "codex",
                 &model,
                 &ctx.request_model,
@@ -802,6 +803,7 @@ impl Pending {
                 true,
                 status,
                 Some(ctx.session_id),
+                ctx.usage_request_id,
             )
             .await;
         });
@@ -894,7 +896,7 @@ async fn session(
                 };
                 if turn.ctx.privacy_filter_config.enabled
                     || turn.ctx.app_config.auto_failover_enabled
-                    || needs_http(&turn.ctx.provider)
+                    || needs_http(&turn.ctx.provider, turn.ctx.outbound_model.as_deref())
                 {
                     super::codex_capabilities::ws(&state, &turn.ctx.provider, &headers, turn.frame["model"].as_str().unwrap_or_default(), false, true);
                     fallback(&state, key.as_deref(), &mut down).await;

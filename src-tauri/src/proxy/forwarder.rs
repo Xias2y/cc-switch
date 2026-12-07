@@ -60,6 +60,7 @@ use endpoint::*;
 use futures::StreamExt;
 use headers::*;
 use http::Extensions;
+use managed_auth::validate_codex_official_request;
 use opencode::*;
 pub use request_body::ForwardBody;
 use request_body::*;

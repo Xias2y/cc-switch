@@ -381,13 +381,16 @@ mod tests {
         route.id = "unrelated".into();
         route.name = "Other".into();
         let db = crate::database::Database::memory().unwrap();
-        db.save_provider("codex", &route).unwrap();
-        db.save_provider("codex", &krill).unwrap();
+        db.save_provider(&crate::app_config::AppType::Codex, &route)
+            .unwrap();
+        db.save_provider(&crate::app_config::AppType::Codex, &krill)
+            .unwrap();
         let members = [crate::mode::stack::Member {
             provider: krill.clone(),
             key: "krill".into(),
             route: false,
             model_ids: vec![],
+            unpublished: None,
         }];
         let target = Target::Proxy {
             route: &route,
